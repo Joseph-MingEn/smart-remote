@@ -1,0 +1,173 @@
+# Smart Remote
+
+以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用。
+
+## 硬體與接線
+
+- ESP32 DevKit V1（ESP32-WROOM-32，CP2102 USB-UART）
+- Phase 1：nRF24L01+ PCB 天線版、100 µF 電容、MJGJD01YL 掛燈
+- Phase 4：VS1838B 38 kHz 紅外線接收器，OUT 接 GPIO27、VCC 接 3V3
+- Phase 5：940 nm 5 V 紅外線發射模組，DAT 接 GPIO25，與 ESP32 共地，使用者已確認供電
+
+完整 GPIO 表與電源說明見 [docs/wiring.md](docs/wiring.md)。GPIO 定義集中於 `include/pins.h`。
+
+## 依賴與建置
+
+需要 PlatformIO Core 或 VS Code PlatformIO IDE。`platformio.ini` 使用 `espressif32`、`esp32dev`、Arduino framework，並依賴 `nrf24/RF24@1.6.0` 與 `crankyoldgit/IRremoteESP8266@2.9.0`。
+
+在本目錄執行：
+
+```sh
+pio run
+pio run -t upload --upload-port /dev/cu.usbserial-0001
+pio device monitor -p /dev/cu.usbserial-0001 -b 115200
+```
+
+本機已確認 `/dev/cu.usbserial-0001` 是 CP2102；在其他電腦上先用 `pio device list` 確認埠名。此任務另在 `../../work/pio-venv` 安裝了獨立 PlatformIO CLI。若系統中沒有 `pio` 指令，從任務根目錄執行：
+
+```sh
+PLATFORMIO_CORE_DIR=work/pio-home work/pio-venv/bin/pio run -d outputs/smart-remote
+```
+
+開啟 monitor 後按 ESP32 的 EN/RESET，預期看到：
+
+```text
+[BOOT] Smart Remote v0.5
+SMART REMOTE BOOT OK
+[NRF24] radio detected
+[IR-RX] Ready on GPIO27 (buffer=1024, timeout=50ms)
+[IR-TX] Ready on GPIO25 (carrier=38 kHz); idle until commanded
+[IR-STORE] Ready (0/8 codes)
+[WIFI] Connected; API at http://<ESP32-IP>:80
+[BOOT] heartbeat
+```
+
+接上 nRF24L01+ 後，Phase 1 預期另看到：
+
+```text
+[NRF24] SPI initialized
+[NRF24] radio detected
+```
+
+若顯示 `[ERROR][NRF24] Radio not responding.`，代表尚未通過 Phase 1，先檢查接線與電源；韌體會停用燈控指令。
+
+## Phase 2–3：掛燈與序列命令
+
+開啟序列監看後，按或轉動原廠 Xiaomi 旋鈕。韌體輪流監聽 channel 6、15、43、68，只接受 CRC 正確的封包；成功時輸出 `[LIGHT] Remote ID captured: 0x......`。這台旋鈕已確認的 ID 寫在 `include/config.h`，重開機後可直接控制。更換旋鈕時需更新該常數、重新編譯，或透過 `light serial 0x......` 暫時設定 ID。
+
+在序列監看器輸入並送出：
+
+```text
+help
+radio status
+radio reset
+light status
+light toggle
+light brightness 1
+light brightness 8
+light brightness 16
+light temp warm
+light temp neutral
+light temp cool
+```
+
+`light toggle` 會以相同 ID 和遞增序號在 channel 6、15、43、68 各送出 10 次封包。亮度 1–16 對應掛燈原生的 0–15 階；色溫以 warm=0、neutral=8、cool=15 階表示。亮度與色溫會先發送歸零指令，再發送目標階數。`[LIGHT] command sent` 只代表 nRF24 已執行發送，仍需目視確認掛燈變化。這些指令不執行配對，原廠旋鈕應繼續可用。若無法擷取 ID，不要先對掛燈重新配對；先確認燈型號為 MJGJD01YL、旋鈕可正常控制、nRF24 電源穩定。實板測試紀錄見 [docs/validation.md](docs/validation.md)。
+
+## Phase 4：紅外線接收
+
+開啟 115200 baud 序列監看，使用電視、冷氣或其他紅外線遙控器對準 VS1838B 並按鍵。Xiaomi 掛燈旋鈕是 nRF24 無線電，不能用來測試紅外線接收。收到訊號時會輸出：
+
+```text
+[IR-RX] Protocol: NEC
+[IR-RX] Address: 0x...
+[IR-RX] Command: 0x...
+[IR-RX] Data: 0x...
+[IR-RX] Bits: 32
+[IR-RX] Raw entries: ...
+[IR-RX] Raw (us): ...
+[IR-RX] End
+```
+
+`ir status` 可查累計擷取次數。`UNKNOWN` 或空調類訊號的 Address/Command 可能顯示 `n/a`；空調類還會列出 `[IR-RX] State` 十六進位資料。`Raw (us)` 是 mark/space 交錯的微秒時序，可供下一階段分析與重放。若接收緩衝區溢位會顯示 `[ERROR][IR-RX]`，該筆 raw 資料不可當作完整封包。即使已解碼，仍應用目標設備的實際回應驗證後續發射。
+
+接收器持續輸出解碼結果，但只在明確輸入 `ir learn` 後儲存下一筆完整訊號供重播。Phase 4 驗收結果見 [docs/phase4-validation.md](docs/phase4-validation.md)。
+
+## Phase 5：紅外線學習與重播
+
+確認發射模組接線與供電後，將發射器對準目標設備。在 115200 baud 序列監看器中輸入：
+
+```text
+ir learn
+```
+
+接著按原廠紅外線遙控器的目標鍵。看到 `[IR-RX] Replay ready: ...` 後，這筆訊號即鎖定；後續收到其他按鍵不會覆蓋。將目標設備調整到可觀察反應的狀態，再輸入：
+
+```text
+ir status
+ir send last
+```
+
+`ir send last` 只發送一次，載波固定 38 kHz；`[IR-TX] command sent` 僅代表 ESP32 已送出時序，務必目視確認目標設備反應。`last` 仍只存在 RAM，重開機後須再次 `ir learn`；Phase 7 可將其另存為具名訊號。要學另一個按鍵，再輸入一次 `ir learn`。空調等長封包及非 38 kHz 裝置需要各自測試；Phase 5 不含排程。實板驗收見 [docs/phase5-validation.md](docs/phase5-validation.md)。
+
+## Phase 6：Wi-Fi REST API
+
+Wi-Fi 設定只放在被 `.gitignore` 排除的 `include/secrets.h`，不可上傳或分享此檔。從 `include/secrets.example.h` 複製，填入 2.4 GHz 網路的 SSID、密碼與至少 24 字元的隨機 `WIFI_API_KEY`；可在本機用 `openssl rand -hex 24` 產生金鑰。此工作區的本機 `secrets.h` 已設定並通過實板 Wi-Fi 測試；分享程式時仍須排除該檔。未設定完整時會顯示 `[WIFI] Disabled`，其餘功能照常運作。填好後重新編譯並燒錄，序列埠會顯示 ESP32 的區域網路 IP。
+
+每個 API 請求都必須附上 `X-API-Key` header；不要把金鑰放進 URL。以下以 `ESP32_IP` 與 `SMART_REMOTE_API_KEY` 代表你在本機設定的值：
+
+| 方法與路徑 | JSON 請求內容 | 功能 |
+| --- | --- | --- |
+| `GET /api/status` | 無 | 回報 radio、燈控、已學紅外線、IR 發送佇列與上次 IR 發送結果 |
+| `POST /api/light/toggle` | 無 | 切換掛燈 |
+| `POST /api/light/brightness` | `{"level":8}` | 設定亮度 1–16 |
+| `POST /api/light/temperature` | `{"value":4000}` | 色溫 2700–6500 K，映射至 0–15 階 |
+| `POST /api/ir/send` | 無 | 排入一次重播，HTTP 回覆後才發送；需再查 status 確認發送結果 |
+| `GET /api/ir/codes` | 無 | 列出 NVS 已儲存的紅外線訊號名稱 |
+| `POST /api/ir/send` | `{"name":"lamp_on"}` | 排入一次具名 NVS 訊號的重播 |
+
+```sh
+curl -H "X-API-Key: $SMART_REMOTE_API_KEY" "http://$ESP32_IP/api/status"
+curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application/json' -d '{"level":8}' "http://$ESP32_IP/api/light/brightness"
+```
+
+掛燈 API 回傳 `{"ok":true,"sent":true,"device_state_verified":false}` 只代表發送動作成功。IR API 回傳 HTTP 202 與 `{"ok":true,"queued":true,"device_state_verified":false}`，表示已排入而非已發射；稍後查 `GET /api/status` 的 `ir_send_pending` 與 `last_ir_send_ok`。兩者都不表示設備已實際反應，仍需目視確認。未授權回 401、參數錯誤回 400、找不到具名訊號回 404、尚未學到 `last` 或已有一筆待發回 409、設備不可用回 503。此 API 使用一般 HTTP，金鑰不會加密傳輸；只供可信任的區域網路使用，勿做路由器轉埠或直接暴露到網際網路。掛燈的 [官方規格](https://www.mi.com/us/product/mi-computer-monitor-light-bar/specs/) 標示色溫 2700–6500 K；換算到 16 階是近似值，不等同實測 Kelvin。Phase 6 驗收紀錄見 [docs/phase6-validation.md](docs/phase6-validation.md)。
+
+## Phase 7：紅外線訊號持久化
+
+`ir learn` 仍只鎖定下一筆完整訊號於 RAM。學到後用 `ir save <name>` 明確存入 ESP32 的 NVS；重啟後即使 `last` 消失，具名訊號仍可用：
+
+```text
+ir learn
+ir save lamp_on
+ir list
+ir send lamp_on
+ir delete lamp_on
+```
+
+名稱限 1–15 字元，須以小寫英文字母開頭，其餘可用小寫字母、數字和底線；`last` 為 RAM 專用保留字。最多儲存 8 筆，每筆最多 1024 個 raw 時序項目，發射載波固定 38 kHz。重名不會自動覆寫；如需重學同一名稱，先確認並執行 `ir delete <name>`，再學習及儲存。刪除只移除指定名稱，不會清除整個 NVS。儲存資料包含格式版本與校驗碼，格式不符或資料毀損時拒絕重播。
+
+API 可用 `GET /api/ir/codes` 查詢名稱，並用下列請求重播：
+
+```sh
+curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application/json' -d '{"name":"lamp_on"}' "http://$ESP32_IP/api/ir/send"
+```
+
+HTTP 202 只表示已排入；再查 `/api/status` 的 `ir_send_pending`、`last_ir_send_ok` 與 `ir_saved_count`，並目視確認設備反應。空請求主體仍代表重播 RAM 中的 `last`，重啟後不能使用，直到重新 `ir learn`。NVS 寫入只在明確下達 `ir save` 時進行，以免每次遙控接收都消耗快閃記憶體寫入次數。實板驗收見 [docs/phase7-validation.md](docs/phase7-validation.md)。
+
+若 NEC raw 重播無法讓設備反應，可用序列診斷指令 `ir test nec 0x1FE807F` 對照標準 NEC 時序；可在尾端加 `0`–`2` 指定 repeat 次數，例如 `ir test nec 0x1FE807F 2`。這不會儲存或改寫 NVS，也不是一般設備的通用控制碼，須使用實際學到的 NEC 資料。診斷發送同樣需要目視驗證。
+
+在約 3 公尺處，這盞燈已通過重啟後連發六次的開燈測試。Wi-Fi API 可用一次請求排入同樣次數的具名重播，依序填寫 `name` 和 `count`。次數可設 1–6，省略時預設一次。對切換鍵使用一次，以免重複切換。
+
+```sh
+curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application/json' -d '{"name":"lamp_on","count":6}' "http://$ESP32_IP/api/ir/send"
+```
+
+## 測試與故障排除
+
+Phase 0 通過條件是編譯、燒錄及上述序列輸出均成功。`[BOOT] heartbeat` 每兩秒重複一次，便於監看器錯過開機瞬間時驗證。如果找不到序列埠，檢查 USB 資料線、CP2102 驅動及埠是否被其他程式佔用。如果燒錄一直等待連線，可依開發板提示按住 BOOT 再重試。如果持續看到亂碼，先拔除 ESP32 上除 USB 以外的接線，再確認 115200 baud 與 USB 線、供電及板上 TX/RX 腳位是否被其他模組占用。
+
+Phase 1 的 nRF24L01+ 接線、供電及電容須先核對；未檢出 radio 時停止後續燈控實作。詳細開發順序見 [docs/architecture.md](docs/architecture.md)。協定參考：[lamperez/xiaomi-lightbar-nrf24](https://github.com/lamperez/xiaomi-lightbar-nrf24)、[zweckj/esphome-xiaomi-lightbar](https://github.com/zweckj/esphome-xiaomi-lightbar)。後者以 MIT 授權提供 CRC 與封包實作參考；RF24 函式庫另依其授權使用。
+
+## 機密資料
+
+Wi-Fi 階段才將 `include/secrets.example.h` 複製為 `include/secrets.h` 並填寫憑證。`secrets.h` 已被 `.gitignore` 排除。

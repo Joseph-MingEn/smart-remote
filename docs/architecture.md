@@ -8,6 +8,7 @@
 - Phase 5：`infrared/ir_transmitter` 在 GPIO25 以 38 kHz 重播學到的原始時序；`ir learn` 只儲存下一筆完整訊號，避免後續操作覆蓋。
 - Phase 6：`network/api_server` 以 ESP32 Wi-Fi STA 提供需 API 金鑰的區域網路 REST API，呼叫既有掛燈與紅外線模組。
 - Phase 7：`infrared/ir_storage` 把明確指定的紅外線 raw 時序以具名 NVS blob 保存，重啟後可用序列命令或 API 發送。
+- Phase 8（規劃中）：由 ESP32 提供[手機控制頁](phase8-mobile-control.md)，呼叫既有區網 API 發送室內紅外線燈的開、關按鍵。
 
 每階段先編譯，再在真實硬體上確認輸出。若 nRF24L01+ 未檢出，暫停燈控開發並檢查接線與電源。
 

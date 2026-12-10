@@ -47,6 +47,8 @@ void handleCommand() {
     const String name = line.substring(8);
     if (!ir_storage::validName(name)) {
       Serial.println("[ERROR][IR-STORE] Name must be 1..15 lowercase letters, digits or underscore; start with a letter.");
+    } else if (ir_receiver::isLearning()) {
+      Serial.println("[ERROR][IR-STORE] Still learning. Wait for Replay ready before saving.");
     } else if (ir_receiver::lastRawLength() == 0) {
       Serial.println("[ERROR][IR-STORE] No learned signal. Run ir learn first.");
     } else if (ir_storage::exists(name)) {

@@ -2,6 +2,10 @@
 
 以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用。
 
+## 用 AI 工具接手開發
+
+在 Antigravity、Cursor 或 Claude Code 中開啟含有 `platformio.ini` 的專案根目錄。Antigravity 和 Cursor 共用 [AGENTS.md](AGENTS.md)，Claude Code 經由 [CLAUDE.md](CLAUDE.md) 匯入同一份指引。更新開發交接內容時，請編輯 `AGENTS.md`；手機頁面的操作與驗收細節維護在 [Phase 8 規格](docs/phase8-mobile-control.md)。
+
 ## 硬體與接線
 
 - ESP32 DevKit V1（ESP32-WROOM-32，CP2102 USB-UART）
@@ -134,17 +138,22 @@ curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application
 
 ## Phase 7：紅外線訊號持久化
 
-`ir learn` 仍只鎖定下一筆完整訊號於 RAM。學到後用 `ir save <name>` 明確存入 ESP32 的 NVS；重啟後即使 `last` 消失，具名訊號仍可用：
+用 `ir list` 查看已存的按鍵。若已有 `lamp_on`，可直接用 `ir send lamp_on` 重播。要新增關燈鍵，先在序列監看器輸入：
 
 ```text
 ir learn
-ir save lamp_on
-ir list
-ir send lamp_on
-ir delete lamp_on
 ```
 
-名稱限 1–15 字元，須以小寫英文字母開頭，其餘可用小寫字母、數字和底線；`last` 為 RAM 專用保留字。最多儲存 8 筆，每筆最多 1024 個 raw 時序項目，發射載波固定 38 kHz。重名不會自動覆寫；如需重學同一名稱，先確認並執行 `ir delete <name>`，再學習及儲存。刪除只移除指定名稱，不會清除整個 NVS。儲存資料包含格式版本與校驗碼，格式不符或資料毀損時拒絕重播。
+對準接收器按原廠遙控器的「關」。等到**本次**序列輸出出現 `[IR-RX] Replay ready`，再輸入：
+
+```text
+ir save lamp_off
+ir list
+```
+
+等候新訊號期間，`ir save` 會拒絕寫入。名稱限 1–15 字元，須以小寫英文字母開頭，其餘可用小寫字母、數字和底線；`last` 為 RAM 專用保留字。最多儲存 8 筆，每筆最多 1024 個 raw 時序項目，發射載波固定 38 kHz。同名寫入會被拒絕。具名按鍵會保留到重啟後，可透過 `ir list` 再次確認。
+
+**移除已存按鍵（選用）**：先用 `ir list` 核對名稱，確定要移除時才執行 `ir delete <name>`。刪除後要使用該名稱，需重新儲存訊號。
 
 API 可用 `GET /api/ir/codes` 查詢名稱，並用下列請求重播：
 
@@ -161,6 +170,10 @@ HTTP 202 只表示已排入；再查 `/api/status` 的 `ir_send_pending`、`last
 ```sh
 curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application/json' -d '{"name":"lamp_on","count":6}' "http://$ESP32_IP/api/ir/send"
 ```
+
+## Phase 8：手機控制頁（規劃中）
+
+預計用手機瀏覽器開啟 ESP32 區網首頁，點按「開燈」或「關燈」重播已儲存的室內燈按鍵。目前已完成文件規格，手機頁面待實作。詳見[手機控制頁規格與驗收條件](docs/phase8-mobile-control.md)。
 
 ## 測試與故障排除
 

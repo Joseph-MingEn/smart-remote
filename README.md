@@ -1,8 +1,10 @@
 # Smart Remote
 
-以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用。
+以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用；V0.6 加入選用的 MQTT 控制，已通過實板驗收。
 
 ## 用 AI 工具接手開發
+
+接手請先讀[進度總表與下一步](docs/handoff.md)，內有各 Phase 驗收結果及最近一次確認的板上狀態。
 
 在 Antigravity、Cursor 或 Claude Code 中開啟含有 `platformio.ini` 的專案根目錄。Antigravity 和 Cursor 共用 [AGENTS.md](AGENTS.md)，Claude Code 經由 [CLAUDE.md](CLAUDE.md) 匯入同一份指引。更新開發交接內容時，請編輯 `AGENTS.md`；手機頁面的操作與驗收細節維護在 [Phase 8 規格](docs/phase8-mobile-control.md)。
 
@@ -17,7 +19,7 @@
 
 ## 依賴與建置
 
-需要 PlatformIO Core 或 VS Code PlatformIO IDE。`platformio.ini` 使用 `espressif32`、`esp32dev`、Arduino framework，並依賴 `nrf24/RF24@1.6.0` 與 `crankyoldgit/IRremoteESP8266@2.9.0`。
+需要 PlatformIO Core 或 VS Code PlatformIO IDE。`platformio.ini` 使用 `espressif32`、`esp32dev`、Arduino framework，並依賴 `nrf24/RF24@1.6.0`、`crankyoldgit/IRremoteESP8266@2.9.0` 與 `knolleary/PubSubClient@2.8`。
 
 在本目錄執行：
 
@@ -27,21 +29,18 @@ pio run -t upload --upload-port /dev/cu.usbserial-0001
 pio device monitor -p /dev/cu.usbserial-0001 -b 115200
 ```
 
-本機已確認 `/dev/cu.usbserial-0001` 是 CP2102；在其他電腦上先用 `pio device list` 確認埠名。此任務另在 `../../work/pio-venv` 安裝了獨立 PlatformIO CLI。若系統中沒有 `pio` 指令，從任務根目錄執行：
-
-```sh
-PLATFORMIO_CORE_DIR=work/pio-home work/pio-venv/bin/pio run -d outputs/smart-remote
-```
+先用 `pio device list` 確認目前電腦的 ESP32 埠名，並替換上例中的埠名。
 
 開啟 monitor 後按 ESP32 的 EN/RESET，預期看到：
 
 ```text
-[BOOT] Smart Remote v0.5
+[BOOT] Smart Remote v0.6
 SMART REMOTE BOOT OK
 [NRF24] radio detected
 [IR-RX] Ready on GPIO27 (buffer=1024, timeout=50ms)
 [IR-TX] Ready on GPIO25 (carrier=38 kHz); idle until commanded
 [IR-STORE] Ready (0/8 codes)
+[MQTT] Disabled: set MQTT_HOST in include/secrets.h.
 [WIFI] Connected; API at http://<ESP32-IP>:80
 [BOOT] heartbeat
 ```
@@ -115,7 +114,7 @@ ir send last
 
 ## Phase 6：Wi-Fi REST API
 
-Wi-Fi 設定只放在被 `.gitignore` 排除的 `include/secrets.h`，不可上傳或分享此檔。從 `include/secrets.example.h` 複製，填入 2.4 GHz 網路的 SSID、密碼與至少 24 字元的隨機 `WIFI_API_KEY`；可在本機用 `openssl rand -hex 24` 產生金鑰。此工作區的本機 `secrets.h` 已設定並通過實板 Wi-Fi 測試；分享程式時仍須排除該檔。未設定完整時會顯示 `[WIFI] Disabled`，其餘功能照常運作。填好後重新編譯並燒錄，序列埠會顯示 ESP32 的區域網路 IP。
+Wi-Fi 設定只放在被 `.gitignore` 排除的 `include/secrets.h`，不可上傳或分享此檔。從 `include/secrets.example.h` 複製，填入 2.4 GHz 網路的 SSID、密碼與至少 24 字元的隨機 `WIFI_API_KEY`；可在本機用 `openssl rand -hex 24` 產生金鑰。原工作區的設定曾通過實板 Wi-Fi 測試；憑證未隨專案導入，需在此工作區自行設定。未設定完整時會顯示 `[WIFI] Disabled`，其餘功能照常運作。填好後重新編譯並燒錄，序列埠會顯示 ESP32 的區域網路 IP。
 
 每個 API 請求都必須附上 `X-API-Key` header；不要把金鑰放進 URL。以下以 `ESP32_IP` 與 `SMART_REMOTE_API_KEY` 代表你在本機設定的值：
 
@@ -175,6 +174,84 @@ curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application
 
 預計用手機瀏覽器開啟 ESP32 區網首頁，點按「開燈」或「關燈」重播已儲存的室內燈按鍵。目前已完成文件規格，手機頁面待實作。詳見[手機控制頁規格與驗收條件](docs/phase8-mobile-control.md)。
 
+## MQTT 控制（v0.6）
+
+除了 HTTP API，ESP32 也能經區網 MQTT broker 控制小米掛燈與室內紅外線燈。MQTT 是選用功能，HTTP API 照常運作；兩者共用同一套參數檢查、錯誤碼與紅外線發送佇列。2026-12-21 已通過實板驗收，紀錄見 [docs/mqtt.md](docs/mqtt.md)。
+
+### 設定
+
+1. 準備同一區網內的 broker。例如在 Mac 安裝 Mosquitto：`brew install mosquitto`。Mosquitto 2.x 預設只接受本機連線，要讓 ESP32 連入，設定檔須加上 `listener 1883`，並用 `mosquitto_passwd` 建立帳密（`allow_anonymous true` 只適合短暫測試）。
+2. 在 `include/secrets.h` 加入 broker 設定，格式見 `include/secrets.example.h`：
+
+   ```c
+   #define MQTT_HOST "192.168.x.x"   // broker 的區網 IP，建議填 IP 而非主機名稱
+   #define MQTT_PORT 1883
+   #define MQTT_USERNAME ""          // broker 允許匿名時留空
+   #define MQTT_PASSWORD ""
+   ```
+
+   沒有這幾行或保留範例值時，開機顯示 `[MQTT] Disabled`，其餘功能不受影響。MQTT 需要 Phase 6 的 Wi-Fi 設定完整（含 `WIFI_API_KEY`）。
+3. 重新編譯並燒錄。開機後預期看到：
+
+   ```text
+   [MQTT] Enabled; waiting for Wi-Fi.
+   [WIFI] Connected; API at http://<ESP32-IP>:80
+   [MQTT] Connecting to configured broker...
+   [MQTT] Connected as smart-remote-xxxxxx; topics under smart-remote/
+   [MQTT] Subscribed smart-remote/cmd/#
+   ```
+
+### 主題
+
+所有主題都在 `smart-remote/` 之下，前綴可在 `include/config.h` 的 `MQTT_TOPIC_PREFIX` 修改。
+
+| 主題 | 方向 | 內容 |
+| --- | --- | --- |
+| `smart-remote/cmd/light/toggle` | 送往 ESP32 | 任意非空內容，例如 `1` |
+| `smart-remote/cmd/light/brightness` | 送往 ESP32 | `1`–`16`，或 `{"level":8}` |
+| `smart-remote/cmd/light/temperature` | 送往 ESP32 | `2700`–`6500`（K），或 `{"value":4000}` |
+| `smart-remote/cmd/ir/send` | 送往 ESP32 | `lamp_on`，或 `{"name":"lamp_on","count":6}`（先 `name` 後 `count`，次數 1–6） |
+| `smart-remote/cmd/ir/codes` | 送往 ESP32 | 任意非空內容，立即重發按鍵清單 |
+| `smart-remote/cmd/status` | 送往 ESP32 | 任意非空內容，立即重發狀態 |
+| `smart-remote/result` | ESP32 發出 | 每個指令一則結果，例如 `{"command":"ir/send","ok":true,"queued":true,"name":"lamp_on","count":6,"device_state_verified":false}` |
+| `smart-remote/status` | ESP32 發出，retained | 與 `GET /api/status` 相同，佇列進度或狀態改變時自動更新 |
+| `smart-remote/ir/codes` | ESP32 發出，retained | 與 `GET /api/ir/codes` 相同，序列 `ir save`／`ir delete` 後也會更新 |
+| `smart-remote/availability` | ESP32 發出，retained | 連線時為 `online`，斷線後由 broker 改成 `offline` |
+
+### 從終端機操作與觀察
+
+一個終端機訂閱全部主題，另一個發送指令。broker 有帳密時，每個命令都加上 `-u <帳號> -P <密碼>`：
+
+```sh
+mosquitto_sub -h <broker IP> -t 'smart-remote/#' -v
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/status -m 1
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/light/toggle -m 1
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/light/brightness -m 8
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/ir/send -m '{"name":"lamp_on","count":6}'
+```
+
+ESP32 的序列監看會同步顯示每則訊息，`<-` 為收到、`->` 為發出：
+
+```text
+[MQTT] <- smart-remote/cmd/ir/send {"name":"lamp_on","count":6}
+[MQTT] ir send lamp_on: queued x6
+[MQTT] -> smart-remote/result {"command":"ir/send","ok":true,"queued":true,...}
+[MQTT] ir send lamp_on: 1/6 sent
+```
+
+### 回覆與行為
+
+- 掛燈指令收到後立即經 nRF24 發送；`sent:true` 只代表已發出，仍需目視確認燈的反應。
+- 紅外線指令只排入佇列，由主迴圈在回呼結束後發射，與 HTTP 共用同一佇列。發送中再送一筆，不論來自 MQTT 或 HTTP，都會被拒絕（MQTT 為 `ir_send_pending`，HTTP 為 409）。
+- 序列顯示 `6/6 sent` 不代表燈有反應。紅外線發射模組沒接外部 5 V 時同樣會顯示 sent，但燈不會動作。
+- 錯誤沿用 HTTP 的錯誤碼，例如 `light_unavailable`、`ir_code_not_found`、`invalid_ir_name`、`level_must_be_1_to_16`、`value_must_be_2700_to_6500_kelvin`；未知主題回 `unknown_command`。
+- **指令不要用 retained（`-r`）發送。** ESP32 每次連線都會先清除指令主題上的 retained 訊息再訂閱，避免舊指令在重啟或重連時重播；空內容的指令一律忽略。
+- broker 斷線時 HTTP API 不受影響。ESP32 從 5 秒開始重試，間隔倍增到 60 秒，恢復後自動重連並重發 retained 狀態。broker 主機不在線時，每次重試最多讓主迴圈停住約 3 秒。
+
+### 安全
+
+MQTT 走明文 TCP、沒有 TLS，也不檢查 `X-API-Key`。能發布到 `smart-remote/cmd/#` 的人就能控制燈，因此請設定 broker 帳密與 ACL，且只在可信任的區域網路使用，勿把 broker 暴露到網際網路。序列紀錄不會印出 broker 位址或帳密。
+
 ## 測試與故障排除
 
 Phase 0 通過條件是編譯、燒錄及上述序列輸出均成功。`[BOOT] heartbeat` 每兩秒重複一次，便於監看器錯過開機瞬間時驗證。如果找不到序列埠，檢查 USB 資料線、CP2102 驅動及埠是否被其他程式佔用。如果燒錄一直等待連線，可依開發板提示按住 BOOT 再重試。如果持續看到亂碼，先拔除 ESP32 上除 USB 以外的接線，再確認 115200 baud 與 USB 線、供電及板上 TX/RX 腳位是否被其他模組占用。
@@ -183,4 +260,4 @@ Phase 1 的 nRF24L01+ 接線、供電及電容須先核對；未檢出 radio 時
 
 ## 機密資料
 
-Wi-Fi 階段才將 `include/secrets.example.h` 複製為 `include/secrets.h` 並填寫憑證。`secrets.h` 已被 `.gitignore` 排除。
+Wi-Fi 階段才將 `include/secrets.example.h` 複製為 `include/secrets.h` 並填寫憑證；使用 MQTT 時，broker 帳密也寫在同一檔。`secrets.h` 已被 `.gitignore` 排除。編譯出的 `.pio/build/esp32dev/firmware.bin` 內含這些憑證，不可分享。

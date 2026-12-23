@@ -4,10 +4,9 @@
 #include <WebServer.h>
 #include <WiFi.h>
 
-#include "infrared/ir_receiver.h"
+#include "device_control.h"
+#include "infrared/ir_send_queue.h"
 #include "infrared/ir_storage.h"
-#include "infrared/ir_transmitter.h"
-#include "radio/nrf24_radio.h"
 #include "radio/xiaomi_lightbar.h"
 
 #if __has_include("secrets.h")
@@ -21,22 +20,10 @@
 namespace {
 constexpr uint16_t kApiPort = 80;
 constexpr unsigned long kReconnectIntervalMs = 10000;
-constexpr unsigned long kIrSendAfterResponseMs = 150;
-constexpr unsigned long kIrRepeatIntervalMs = 700;
-constexpr uint8_t kMaxIrSendCount = 6;
-constexpr uint16_t kWarmestKelvin = 2700;
-constexpr uint16_t kCoolestKelvin = 6500;
 WebServer server(kApiPort);
 bool configured = false;
 bool listening = false;
 unsigned long last_connect_attempt_ms = 0;
-bool ir_send_pending = false;
-unsigned long ir_send_due_ms = 0;
-uint8_t ir_send_total = 0;
-uint8_t ir_send_remaining = 0;
-bool ir_send_result_known = false;
-bool last_ir_send_ok = false;
-String ir_send_name;
 
 void sendJson(int status, const String& body) {
   server.sendHeader("Cache-Control", "no-store");
@@ -61,84 +48,8 @@ bool authorized() {
   return true;
 }
 
-void skipWhitespace(const char*& cursor) {
-  while (*cursor == ' ' || *cursor == '\t' || *cursor == '\r' ||
-         *cursor == '\n') ++cursor;
-}
-
-bool parseSingleUnsigned(const String& body, const char* key,
-                         uint16_t& value) {
-  if (body.length() == 0 || body.length() > 64) return false;
-  const char* cursor = body.c_str();
-  skipWhitespace(cursor);
-  if (*cursor++ != '{') return false;
-  skipWhitespace(cursor);
-  if (*cursor++ != '"') return false;
-  const size_t key_length = strlen(key);
-  if (strncmp(cursor, key, key_length) != 0) return false;
-  cursor += key_length;
-  if (*cursor++ != '"') return false;
-  skipWhitespace(cursor);
-  if (*cursor++ != ':') return false;
-  skipWhitespace(cursor);
-  if (*cursor < '0' || *cursor > '9') return false;
-  if (*cursor == '0' && cursor[1] >= '0' && cursor[1] <= '9') return false;
-  uint32_t parsed = 0;
-  do {
-    parsed = parsed * 10 + (*cursor++ - '0');
-    if (parsed > UINT16_MAX) return false;
-  } while (*cursor >= '0' && *cursor <= '9');
-  skipWhitespace(cursor);
-  if (*cursor++ != '}') return false;
-  skipWhitespace(cursor);
-  if (*cursor != '\0') return false;
-  value = static_cast<uint16_t>(parsed);
-  return true;
-}
-
-bool parseNameAndCount(const String& body, String& name, uint8_t& count) {
-  if (body.length() == 0 || body.length() > 64) return false;
-  const char* cursor = body.c_str();
-  skipWhitespace(cursor);
-  if (*cursor++ != '{') return false;
-  skipWhitespace(cursor);
-  if (strncmp(cursor, "\"name\"", 6) != 0) return false;
-  cursor += 6;
-  skipWhitespace(cursor);
-  if (*cursor++ != ':') return false;
-  skipWhitespace(cursor);
-  if (*cursor++ != '"') return false;
-  const char* start = cursor;
-  while ((*cursor >= 'a' && *cursor <= 'z') ||
-         (*cursor >= '0' && *cursor <= '9') || *cursor == '_') {
-    ++cursor;
-    if (cursor - start > 15) return false;
-  }
-  const size_t name_length = cursor - start;
-  if (*cursor++ != '"') return false;
-  skipWhitespace(cursor);
-  count = 1;
-  if (*cursor == ',') {
-    ++cursor;
-    skipWhitespace(cursor);
-    if (strncmp(cursor, "\"count\"", 7) != 0) return false;
-    cursor += 7;
-    skipWhitespace(cursor);
-    if (*cursor++ != ':') return false;
-    skipWhitespace(cursor);
-    if (*cursor < '1' || *cursor > '0' + kMaxIrSendCount) return false;
-    count = static_cast<uint8_t>(*cursor++ - '0');
-    skipWhitespace(cursor);
-  }
-  if (*cursor++ != '}') return false;
-  skipWhitespace(cursor);
-  if (*cursor != '\0') return false;
-  name = String(start).substring(0, name_length);
-  return ir_storage::validName(name);
-}
-
 bool lightReady() {
-  if (!nrf24_radio::detected() || !xiaomi_lightbar::hasRemoteSerial()) {
+  if (!device_control::lightReady()) {
     sendJson(503, "{\"ok\":false,\"error\":\"light_unavailable\"}");
     return false;
   }
@@ -147,25 +58,7 @@ bool lightReady() {
 
 void handleStatus() {
   if (!authorized()) return;
-  const String body = String("{\"ok\":true,\"radio\":") +
-                      (nrf24_radio::detected() ? "true" : "false") +
-                      ",\"light_ready\":" +
-                      (nrf24_radio::detected() &&
-                               xiaomi_lightbar::hasRemoteSerial()
-                           ? "true" : "false") +
-                      ",\"ir_replay_ready\":" +
-                      (ir_receiver::lastRawLength() > 0 ? "true" : "false") +
-                      ",\"ir_saved_count\":" +
-                      String(static_cast<unsigned>(ir_storage::count())) +
-                      ",\"ir_send_pending\":" +
-                      (ir_send_pending ? "true" : "false") +
-                      ",\"ir_send_remaining\":" +
-                      String(static_cast<unsigned>(ir_send_remaining)) +
-                      ",\"last_ir_send_ok\":" +
-                      (ir_send_result_known
-                           ? (last_ir_send_ok ? "true" : "false") : "null") +
-                      "}";
-  sendJson(200, body);
+  sendJson(200, device_control::statusJson());
 }
 
 void handleIrCodes() {
@@ -190,7 +83,8 @@ void handleToggle() {
 void handleBrightness() {
   if (!authorized()) return;
   uint16_t level = 0;
-  if (!parseSingleUnsigned(server.arg("plain"), "level", level) ||
+  if (!device_control::parseSingleUnsigned(server.arg("plain"), "level",
+                                           level) ||
       level < 1 || level > 16) {
     sendJson(400, "{\"ok\":false,\"error\":\"level_must_be_1_to_16\"}");
     return;
@@ -207,15 +101,15 @@ void handleBrightness() {
 void handleTemperature() {
   if (!authorized()) return;
   uint16_t kelvin = 0;
-  if (!parseSingleUnsigned(server.arg("plain"), "value", kelvin) ||
-      kelvin < kWarmestKelvin || kelvin > kCoolestKelvin) {
+  if (!device_control::parseSingleUnsigned(server.arg("plain"), "value",
+                                           kelvin) ||
+      kelvin < device_control::kWarmestKelvin ||
+      kelvin > device_control::kCoolestKelvin) {
     sendJson(400, "{\"ok\":false,\"error\":\"value_must_be_2700_to_6500_kelvin\"}");
     return;
   }
   if (!lightReady()) return;
-  const uint8_t step = static_cast<uint8_t>(
-      ((kelvin - kWarmestKelvin) * 15UL + 1900UL) /
-      (kCoolestKelvin - kWarmestKelvin));
+  const uint8_t step = device_control::kelvinToStep(kelvin);
   const bool sent = xiaomi_lightbar::temperature(step);
   const String body = sent
       ? String("{\"ok\":true,\"sent\":true,\"step\":") + step +
@@ -228,36 +122,33 @@ void handleTemperature() {
 
 void handleIrSend() {
   if (!authorized()) return;
-  if (ir_send_pending) {
+  if (ir_send_queue::pending()) {
     sendJson(409, "{\"ok\":false,\"error\":\"ir_send_pending\"}");
     return;
   }
   String name;
   uint8_t count = 1;
   const String request_body = server.arg("plain");
-  if (request_body.length() > 0) {
-    if (!parseNameAndCount(request_body, name, count)) {
-      sendJson(400, "{\"ok\":false,\"error\":\"invalid_ir_name\"}");
-      return;
-    }
-    if (!ir_storage::exists(name)) {
-      sendJson(404, "{\"ok\":false,\"error\":\"ir_code_not_found\"}");
-      return;
-    }
-  } else if (ir_receiver::lastRawLength() == 0) {
-    sendJson(409, "{\"ok\":false,\"error\":\"no_learned_ir_signal\"}");
+  if (request_body.length() > 0 &&
+      !device_control::parseNameAndCount(request_body, name, count)) {
+    sendJson(400, "{\"ok\":false,\"error\":\"invalid_ir_name\"}");
     return;
   }
-  ir_send_name = name;
-  ir_send_pending = true;
-  ir_send_total = count;
-  ir_send_remaining = count;
-  ir_send_due_ms = millis() + kIrSendAfterResponseMs;
-  ir_send_result_known = false;
-  sendJson(202, String("{\"ok\":true,\"queued\":true,\"count\":") +
-                    count + ",\"device_state_verified\":false}");
-  Serial.printf("[API] ir send %s: queued x%u\n",
-                name.isEmpty() ? "last" : name.c_str(), count);
+  switch (ir_send_queue::enqueue(name, count, "API")) {
+    case ir_send_queue::EnqueueResult::kQueued:
+      sendJson(202, String("{\"ok\":true,\"queued\":true,\"count\":") +
+                        count + ",\"device_state_verified\":false}");
+      return;
+    case ir_send_queue::EnqueueResult::kBusy:
+      sendJson(409, "{\"ok\":false,\"error\":\"ir_send_pending\"}");
+      return;
+    case ir_send_queue::EnqueueResult::kNotFound:
+      sendJson(404, "{\"ok\":false,\"error\":\"ir_code_not_found\"}");
+      return;
+    case ir_send_queue::EnqueueResult::kNoLearnedSignal:
+      sendJson(409, "{\"ok\":false,\"error\":\"no_learned_ir_signal\"}");
+      return;
+  }
 }
 }  // namespace
 
@@ -324,29 +215,8 @@ void poll() {
       Serial.println("[WIFI] Reconnecting...");
     }
   }
-
-  // Send after the HTTP handler has returned and its response is complete.
-  // IR timing is sensitive to work performed inside request callbacks.
-  if (ir_send_pending &&
-      static_cast<int32_t>(millis() - ir_send_due_ms) >= 0) {
-    const bool sent = ir_send_name.isEmpty()
-                          ? ir_transmitter::sendLast()
-                          : ir_transmitter::sendNamed(ir_send_name);
-    Serial.printf("[API] ir send %s: %u/%u %s\n",
-                  ir_send_name.isEmpty() ? "last" : ir_send_name.c_str(),
-                  static_cast<unsigned>(ir_send_total - ir_send_remaining + 1),
-                  static_cast<unsigned>(ir_send_total), sent ? "sent" : "failed");
-    --ir_send_remaining;
-    if (!sent || ir_send_remaining == 0) {
-      ir_send_pending = false;
-      ir_send_remaining = 0;
-      last_ir_send_ok = sent;
-      ir_send_result_known = true;
-      ir_send_name = "";
-    } else {
-      ir_send_due_ms = millis() + kIrRepeatIntervalMs;
-    }
-  }
 }
+
+bool wifiEnabled() { return configured; }
 
 }  // namespace api_server

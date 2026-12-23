@@ -1,8 +1,10 @@
 # Smart Remote
 
-以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用。
+以 ESP32 DevKit V1 和 nRF24L01+ 控制 Xiaomi Mi Computer Monitor Light Bar **MJGJD01YL**。V0.1 的開關、亮度、色溫與序列 CLI 已在實板驗證。V0.2 增加 GPIO27 紅外線接收；V0.3 增加 GPIO25 的手動學習與重播；V0.4 加入 Wi-Fi REST API；V0.5 可把紅外線訊號以名稱存入 ESP32 NVS，重啟後繼續使用；V0.6 加入選用的 MQTT 控制，已通過實板驗收。
 
 ## 用 AI 工具接手開發
+
+接手請先讀[進度總表與下一步](docs/handoff.md)，內有各 Phase 驗收結果及最近一次確認的板上狀態。
 
 在 Antigravity、Cursor 或 Claude Code 中開啟含有 `platformio.ini` 的專案根目錄。Antigravity 和 Cursor 共用 [AGENTS.md](AGENTS.md)，Claude Code 經由 [CLAUDE.md](CLAUDE.md) 匯入同一份指引。更新開發交接內容時，請編輯 `AGENTS.md`；手機頁面的操作與驗收細節維護在 [Phase 8 規格](docs/phase8-mobile-control.md)。
 
@@ -17,7 +19,7 @@
 
 ## 依賴與建置
 
-需要 PlatformIO Core 或 VS Code PlatformIO IDE。`platformio.ini` 使用 `espressif32`、`esp32dev`、Arduino framework，並依賴 `nrf24/RF24@1.6.0` 與 `crankyoldgit/IRremoteESP8266@2.9.0`。
+需要 PlatformIO Core 或 VS Code PlatformIO IDE。`platformio.ini` 使用 `espressif32`、`esp32dev`、Arduino framework，並依賴 `nrf24/RF24@1.6.0`、`crankyoldgit/IRremoteESP8266@2.9.0` 與 `knolleary/PubSubClient@2.8`。
 
 在本目錄執行：
 
@@ -27,21 +29,18 @@ pio run -t upload --upload-port /dev/cu.usbserial-0001
 pio device monitor -p /dev/cu.usbserial-0001 -b 115200
 ```
 
-本機已確認 `/dev/cu.usbserial-0001` 是 CP2102；在其他電腦上先用 `pio device list` 確認埠名。此任務另在 `../../work/pio-venv` 安裝了獨立 PlatformIO CLI。若系統中沒有 `pio` 指令，從任務根目錄執行：
-
-```sh
-PLATFORMIO_CORE_DIR=work/pio-home work/pio-venv/bin/pio run -d outputs/smart-remote
-```
+先用 `pio device list` 確認目前電腦的 ESP32 埠名，並替換上例中的埠名。
 
 開啟 monitor 後按 ESP32 的 EN/RESET，預期看到：
 
 ```text
-[BOOT] Smart Remote v0.5
+[BOOT] Smart Remote v0.6
 SMART REMOTE BOOT OK
 [NRF24] radio detected
 [IR-RX] Ready on GPIO27 (buffer=1024, timeout=50ms)
 [IR-TX] Ready on GPIO25 (carrier=38 kHz); idle until commanded
 [IR-STORE] Ready (0/8 codes)
+[MQTT] Disabled: set MQTT_HOST in include/secrets.h.
 [WIFI] Connected; API at http://<ESP32-IP>:80
 [BOOT] heartbeat
 ```
@@ -115,7 +114,7 @@ ir send last
 
 ## Phase 6：Wi-Fi REST API
 
-Wi-Fi 設定只放在被 `.gitignore` 排除的 `include/secrets.h`，不可上傳或分享此檔。從 `include/secrets.example.h` 複製，填入 2.4 GHz 網路的 SSID、密碼與至少 24 字元的隨機 `WIFI_API_KEY`；可在本機用 `openssl rand -hex 24` 產生金鑰。此工作區的本機 `secrets.h` 已設定並通過實板 Wi-Fi 測試；分享程式時仍須排除該檔。未設定完整時會顯示 `[WIFI] Disabled`，其餘功能照常運作。填好後重新編譯並燒錄，序列埠會顯示 ESP32 的區域網路 IP。
+Wi-Fi 設定只放在被 `.gitignore` 排除的 `include/secrets.h`，不可上傳或分享此檔。從 `include/secrets.example.h` 複製，填入 2.4 GHz 網路的 SSID、密碼與至少 24 字元的隨機 `WIFI_API_KEY`；可在本機用 `openssl rand -hex 24` 產生金鑰。原工作區的設定曾通過實板 Wi-Fi 測試；憑證未隨專案導入，需在此工作區自行設定。未設定完整時會顯示 `[WIFI] Disabled`，其餘功能照常運作。填好後重新編譯並燒錄，序列埠會顯示 ESP32 的區域網路 IP。
 
 每個 API 請求都必須附上 `X-API-Key` header；不要把金鑰放進 URL。以下以 `ESP32_IP` 與 `SMART_REMOTE_API_KEY` 代表你在本機設定的值：
 
@@ -174,6 +173,10 @@ curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application
 ## Phase 8：手機控制頁（規劃中）
 
 預計用手機瀏覽器開啟 ESP32 區網首頁，點按「開燈」或「關燈」重播已儲存的室內燈按鍵。目前已完成文件規格，手機頁面待實作。詳見[手機控制頁規格與驗收條件](docs/phase8-mobile-control.md)。
+
+## MQTT 控制（v0.6）
+
+在 `include/secrets.h` 設定 `MQTT_HOST` 等值後，ESP32 會連上區網 broker，透過 `smart-remote/cmd/...` 主題接受掛燈與紅外線指令，並把結果和狀態發布到 `smart-remote/result`、`smart-remote/status`。所有收發都會以 `[MQTT]` 前綴印在序列監看。主題、payload、終端機測試指令與驗收步驟見 [docs/mqtt.md](docs/mqtt.md)。
 
 ## 測試與故障排除
 

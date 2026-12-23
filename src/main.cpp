@@ -5,7 +5,9 @@
 #include "infrared/ir_receiver.h"
 #include "infrared/ir_storage.h"
 #include "infrared/ir_transmitter.h"
+#include "infrared/ir_send_queue.h"
 #include "network/api_server.h"
+#include "network/mqtt_client.h"
 #include "radio/nrf24_radio.h"
 #include "radio/xiaomi_lightbar.h"
 
@@ -159,13 +161,14 @@ void pollSerial() {
 void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   delay(1000);
-  Serial.println("[BOOT] Smart Remote v0.5");
+  Serial.println("[BOOT] Smart Remote v0.6");
   Serial.println("SMART REMOTE BOOT OK");
   initializeRadioAndLightbar();
   ir_receiver::begin();
   ir_storage::begin();
   ir_transmitter::begin();
   api_server::begin();
+  mqtt_client::begin();
 }
 
 void loop() {
@@ -173,6 +176,9 @@ void loop() {
   xiaomi_lightbar::poll();
   ir_receiver::poll();
   api_server::poll();
+  mqtt_client::poll();
+  // Fire queued IR repeats outside HTTP and MQTT callbacks.
+  ir_send_queue::poll();
   static unsigned long last_heartbeat_ms = 0;
   const unsigned long now_ms = millis();
   if (now_ms - last_heartbeat_ms >= 2000) {

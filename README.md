@@ -176,7 +176,81 @@ curl -X POST -H "X-API-Key: $SMART_REMOTE_API_KEY" -H 'Content-Type: application
 
 ## MQTT 控制（v0.6）
 
-在 `include/secrets.h` 設定 `MQTT_HOST` 等值後，ESP32 會連上區網 broker，透過 `smart-remote/cmd/...` 主題接受掛燈與紅外線指令，並把結果和狀態發布到 `smart-remote/result`、`smart-remote/status`。所有收發都會以 `[MQTT]` 前綴印在序列監看。主題、payload、終端機測試指令與驗收步驟見 [docs/mqtt.md](docs/mqtt.md)。
+除了 HTTP API，ESP32 也能經區網 MQTT broker 控制小米掛燈與室內紅外線燈。MQTT 是選用功能，HTTP API 照常運作；兩者共用同一套參數檢查、錯誤碼與紅外線發送佇列。2026-12-21 已通過實板驗收，紀錄見 [docs/mqtt.md](docs/mqtt.md)。
+
+### 設定
+
+1. 準備同一區網內的 broker。例如在 Mac 安裝 Mosquitto：`brew install mosquitto`。Mosquitto 2.x 預設只接受本機連線，要讓 ESP32 連入，設定檔須加上 `listener 1883`，並用 `mosquitto_passwd` 建立帳密（`allow_anonymous true` 只適合短暫測試）。
+2. 在 `include/secrets.h` 加入 broker 設定，格式見 `include/secrets.example.h`：
+
+   ```c
+   #define MQTT_HOST "192.168.x.x"   // broker 的區網 IP，建議填 IP 而非主機名稱
+   #define MQTT_PORT 1883
+   #define MQTT_USERNAME ""          // broker 允許匿名時留空
+   #define MQTT_PASSWORD ""
+   ```
+
+   沒有這幾行或保留範例值時，開機顯示 `[MQTT] Disabled`，其餘功能不受影響。MQTT 需要 Phase 6 的 Wi-Fi 設定完整（含 `WIFI_API_KEY`）。
+3. 重新編譯並燒錄。開機後預期看到：
+
+   ```text
+   [MQTT] Enabled; waiting for Wi-Fi.
+   [WIFI] Connected; API at http://<ESP32-IP>:80
+   [MQTT] Connecting to configured broker...
+   [MQTT] Connected as smart-remote-xxxxxx; topics under smart-remote/
+   [MQTT] Subscribed smart-remote/cmd/#
+   ```
+
+### 主題
+
+所有主題都在 `smart-remote/` 之下，前綴可在 `include/config.h` 的 `MQTT_TOPIC_PREFIX` 修改。
+
+| 主題 | 方向 | 內容 |
+| --- | --- | --- |
+| `smart-remote/cmd/light/toggle` | 送往 ESP32 | 任意非空內容，例如 `1` |
+| `smart-remote/cmd/light/brightness` | 送往 ESP32 | `1`–`16`，或 `{"level":8}` |
+| `smart-remote/cmd/light/temperature` | 送往 ESP32 | `2700`–`6500`（K），或 `{"value":4000}` |
+| `smart-remote/cmd/ir/send` | 送往 ESP32 | `lamp_on`，或 `{"name":"lamp_on","count":6}`（先 `name` 後 `count`，次數 1–6） |
+| `smart-remote/cmd/ir/codes` | 送往 ESP32 | 任意非空內容，立即重發按鍵清單 |
+| `smart-remote/cmd/status` | 送往 ESP32 | 任意非空內容，立即重發狀態 |
+| `smart-remote/result` | ESP32 發出 | 每個指令一則結果，例如 `{"command":"ir/send","ok":true,"queued":true,"name":"lamp_on","count":6,"device_state_verified":false}` |
+| `smart-remote/status` | ESP32 發出，retained | 與 `GET /api/status` 相同，佇列進度或狀態改變時自動更新 |
+| `smart-remote/ir/codes` | ESP32 發出，retained | 與 `GET /api/ir/codes` 相同，序列 `ir save`／`ir delete` 後也會更新 |
+| `smart-remote/availability` | ESP32 發出，retained | 連線時為 `online`，斷線後由 broker 改成 `offline` |
+
+### 從終端機操作與觀察
+
+一個終端機訂閱全部主題，另一個發送指令。broker 有帳密時，每個命令都加上 `-u <帳號> -P <密碼>`：
+
+```sh
+mosquitto_sub -h <broker IP> -t 'smart-remote/#' -v
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/status -m 1
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/light/toggle -m 1
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/light/brightness -m 8
+mosquitto_pub -h <broker IP> -t smart-remote/cmd/ir/send -m '{"name":"lamp_on","count":6}'
+```
+
+ESP32 的序列監看會同步顯示每則訊息，`<-` 為收到、`->` 為發出：
+
+```text
+[MQTT] <- smart-remote/cmd/ir/send {"name":"lamp_on","count":6}
+[MQTT] ir send lamp_on: queued x6
+[MQTT] -> smart-remote/result {"command":"ir/send","ok":true,"queued":true,...}
+[MQTT] ir send lamp_on: 1/6 sent
+```
+
+### 回覆與行為
+
+- 掛燈指令收到後立即經 nRF24 發送；`sent:true` 只代表已發出，仍需目視確認燈的反應。
+- 紅外線指令只排入佇列，由主迴圈在回呼結束後發射，與 HTTP 共用同一佇列。發送中再送一筆，不論來自 MQTT 或 HTTP，都會被拒絕（MQTT 為 `ir_send_pending`，HTTP 為 409）。
+- 序列顯示 `6/6 sent` 不代表燈有反應。紅外線發射模組沒接外部 5 V 時同樣會顯示 sent，但燈不會動作。
+- 錯誤沿用 HTTP 的錯誤碼，例如 `light_unavailable`、`ir_code_not_found`、`invalid_ir_name`、`level_must_be_1_to_16`、`value_must_be_2700_to_6500_kelvin`；未知主題回 `unknown_command`。
+- **指令不要用 retained（`-r`）發送。** ESP32 每次連線都會先清除指令主題上的 retained 訊息再訂閱，避免舊指令在重啟或重連時重播；空內容的指令一律忽略。
+- broker 斷線時 HTTP API 不受影響。ESP32 從 5 秒開始重試，間隔倍增到 60 秒，恢復後自動重連並重發 retained 狀態。broker 主機不在線時，每次重試最多讓主迴圈停住約 3 秒。
+
+### 安全
+
+MQTT 走明文 TCP、沒有 TLS，也不檢查 `X-API-Key`。能發布到 `smart-remote/cmd/#` 的人就能控制燈，因此請設定 broker 帳密與 ACL，且只在可信任的區域網路使用，勿把 broker 暴露到網際網路。序列紀錄不會印出 broker 位址或帳密。
 
 ## 測試與故障排除
 
@@ -186,4 +260,4 @@ Phase 1 的 nRF24L01+ 接線、供電及電容須先核對；未檢出 radio 時
 
 ## 機密資料
 
-Wi-Fi 階段才將 `include/secrets.example.h` 複製為 `include/secrets.h` 並填寫憑證。`secrets.h` 已被 `.gitignore` 排除。
+Wi-Fi 階段才將 `include/secrets.example.h` 複製為 `include/secrets.h` 並填寫憑證；使用 MQTT 時，broker 帳密也寫在同一檔。`secrets.h` 已被 `.gitignore` 排除。編譯出的 `.pio/build/esp32dev/firmware.bin` 內含這些憑證，不可分享。
